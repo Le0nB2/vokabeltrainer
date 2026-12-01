@@ -13,3 +13,8 @@ id = "GHSA-7589-6fvf-x4pw"
 ignoreUntil = "2027-01-19T23:59:59Z"
 reason = "Unreachable in production: Dev-only dependency / not exposed"
 
+[[IgnoredVulns]]
+id = "GHSA-ghv9-86vm-4v8m"
+ignoreUntil = "2027-01-30T23:59:59Z"
+reason = "Unreachable in production: Dev-only dependency (eslint -> cross-spawn, Windows batch-only)"
+
