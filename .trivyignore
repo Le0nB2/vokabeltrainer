@@ -14,3 +14,7 @@ GHSA-7589-6fvf-x4pw
 CVE-2026-137199
 GHSA-ghv9-86vm-4v8m
 
+# Expire: 2027-01-31 - Unreachable in production: Dev-only dependency (eslint/@typescript-eslint -> minimatch@10.2.6)
+CVE-2026-140006
+GHSA-c859-jr93-m5j4
+
