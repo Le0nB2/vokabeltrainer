@@ -10,6 +10,8 @@ import {
   isPaidModel,
   isFreeModel,
   probeModelTier,
+  classifyProbeError,
+  MODEL_PROBE_TTL_MS,
 } from "@/lib/services/ai-models";
 
 describe("ai-models service", () => {
@@ -77,10 +79,13 @@ describe("ai-models service", () => {
           description: "Schnelles Modell",
           provider: "gemini",
           tier: "free",
+          tierSource: "heuristic",
+          lastCheckedAt: null,
+          lastCheckError: null,
           createdAt: new Date(),
           updatedAt: new Date(),
         },
-      ]);
+      ] as any);
 
       const models = await getStoredAiModels();
       expect(models).toEqual([
@@ -90,6 +95,9 @@ describe("ai-models service", () => {
           displayName: "Gemini 3.8 Flash",
           description: "Schnelles Modell",
           tier: "free",
+          tierSource: "heuristic",
+          lastCheckedAt: null,
+          lastCheckError: null,
         },
       ]);
     });
@@ -112,6 +120,7 @@ describe("ai-models service", () => {
     });
 
     it("fetches, filters, and stores valid Gemini models in database", async () => {
+      vi.spyOn(prisma.aiModel, "findMany").mockResolvedValueOnce([]);
       vi.spyOn(prisma, "$transaction").mockImplementation(async (cb: any) => {
         return cb(prisma);
       });
@@ -156,6 +165,9 @@ describe("ai-models service", () => {
           description: "Fast model",
           provider: "gemini",
           tier: "free",
+          tierSource: "heuristic",
+          lastCheckedAt: expect.any(Date),
+          lastCheckError: null,
         },
         create: {
           id: "gemini-3.5-flash",
@@ -164,6 +176,9 @@ describe("ai-models service", () => {
           description: "Fast model",
           provider: "gemini",
           tier: "free",
+          tierSource: "heuristic",
+          lastCheckedAt: expect.any(Date),
+          lastCheckError: null,
         },
       });
       expect(prisma.apiUsageLog.create).toHaveBeenCalledWith({
@@ -173,6 +188,55 @@ describe("ai-models service", () => {
           endpoint: "models",
         },
       });
+    });
+
+    it("re-probes unknown models and respects fresh cache unless forceReprobe is true", async () => {
+      const freshDate = new Date(Date.now() - MODEL_PROBE_TTL_MS / 2);
+      const generateContentMock = vi.fn().mockResolvedValue({ text: "ok" });
+      vi.spyOn(prisma, "$transaction").mockImplementation(async (cb: any) => cb(prisma));
+      vi.spyOn(prisma.aiModel, "deleteMany").mockResolvedValue({ count: 0 });
+      vi.spyOn(prisma.aiModel, "upsert").mockResolvedValue({ id: "gemini-4-xenon" } as any);
+      vi.spyOn(prisma.apiUsageLog, "create").mockResolvedValue({ id: "log-1" } as any);
+
+      const mockClient = {
+        models: {
+          list: async function* () {
+            yield {
+              name: "models/gemini-4-xenon",
+              displayName: "Gemini 4 Xenon",
+              supportedActions: ["generateContent"],
+              description: "New model",
+            };
+          },
+          generateContent: generateContentMock,
+        },
+      };
+
+      // 1. Fresh cached model should NOT be re-probed
+      vi.spyOn(prisma.aiModel, "findMany").mockResolvedValueOnce([
+        {
+          id: "gemini-4-xenon",
+          tier: "free",
+          tierSource: "probe",
+          lastCheckedAt: freshDate,
+          lastCheckError: null,
+        },
+      ] as any);
+      await fetchAndPersistGoogleModels(mockClient);
+      expect(generateContentMock).not.toHaveBeenCalled();
+
+      // 2. With forceReprobe: true, it IS re-probed
+      vi.spyOn(prisma.aiModel, "findMany").mockResolvedValueOnce([
+        {
+          id: "gemini-4-xenon",
+          tier: "paid",
+          tierSource: "probe",
+          lastCheckedAt: freshDate,
+          lastCheckError: "quota_limit_zero",
+        },
+      ] as any);
+      await fetchAndPersistGoogleModels(mockClient, { forceReprobe: true });
+      expect(generateContentMock).toHaveBeenCalledTimes(1);
     });
 
     it("logs error to apiUsageLog when client call fails", async () => {
@@ -239,12 +303,16 @@ describe("ai-models service", () => {
       expect(isFreeModel("gemini-4-neon")).toBe(false);
     });
 
-    it("classifies Hydrogen, Flash, and Flash-Lite models as free tier", () => {
+    it("classifies Helium, Hydrogen, Flash, and Flash-Lite models as free tier", () => {
+      expect(getModelTier("gemini-helium")).toBe("free");
+      expect(getModelTier("gemini-4-helium")).toBe("free");
+      expect(getHeuristicModelTier("gemini-helium", "Gemini Helium")).toBe("free");
       expect(getModelTier("gemini-4-hydrogen")).toBe("free");
       expect(getModelTier("gemini-3.5-flash-lite")).toBe("free");
       expect(getModelTier("gemini-3.1-flash-lite")).toBe("free");
       expect(getModelTier("gemini-3.8-flash")).toBe("free");
       expect(getModelTier("gemini-flash-latest")).toBe("free");
+      expect(isFreeModel("gemini-helium")).toBe(true);
       expect(isFreeModel("gemini-4-hydrogen")).toBe(true);
       expect(isPaidModel("gemini-4-hydrogen")).toBe(false);
     });
@@ -255,23 +323,68 @@ describe("ai-models service", () => {
       expect(getModelTier("gemini-5-frontier")).toBe("paid");
     });
 
-    it("probeModelTier probes with 1-token request and identifies free vs paid", async () => {
+    it("classifyProbeError only returns paid on explicit quota limit: 0", () => {
+      expect(
+        classifyProbeError({
+          status: 429,
+          message: "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0",
+        })
+      ).toEqual({ tier: "paid", lastCheckError: "quota_limit_zero" });
+
+      expect(
+        classifyProbeError({
+          status: 429,
+          message: "Too many requests, please retry in 10s",
+        })
+      ).toEqual({ tier: "unknown", lastCheckError: "rate_limited" });
+
+      expect(
+        classifyProbeError({
+          status: 503,
+          message: "This model is currently experiencing high demand.",
+        })
+      ).toEqual({ tier: "unknown", lastCheckError: "overloaded" });
+
+      expect(
+        classifyProbeError(new Error("Probe timeout after 8000ms"))
+      ).toEqual({ tier: "unknown", lastCheckError: "timeout" });
+
+      expect(
+        classifyProbeError(new Error("Bad request: invalid parameter"))
+      ).toEqual({ tier: "unknown", lastCheckError: "error" });
+    });
+
+    it("probeModelTier probes with lightweight request and classifies free, paid, and transient errors", async () => {
       const mockSuccessClient = {
         models: {
           generateContent: vi.fn().mockResolvedValue({ text: "ok" }),
         },
       };
-      const mockFailClient = {
+      const mockQuotaZeroClient = {
         models: {
-          generateContent: vi.fn().mockRejectedValue(new Error("Quota limit: 0 for this model")),
+          generateContent: vi.fn().mockRejectedValue({
+            status: 429,
+            message: "Quota limit: 0 for this model",
+          }),
+        },
+      };
+      const mockOverloadedClient = {
+        models: {
+          generateContent: vi.fn().mockRejectedValue({
+            status: 503,
+            message: "Service unavailable",
+          }),
         },
       };
 
       const resSuccess = await probeModelTier(mockSuccessClient, "gemini-4-test");
-      expect(resSuccess).toBe("free");
+      expect(resSuccess).toEqual({ tier: "free", lastCheckError: null });
 
-      const resFail = await probeModelTier(mockFailClient, "gemini-4-test");
-      expect(resFail).toBe("paid");
+      const resQuotaZero = await probeModelTier(mockQuotaZeroClient, "gemini-4-test");
+      expect(resQuotaZero).toEqual({ tier: "paid", lastCheckError: "quota_limit_zero" });
+
+      const resOverloaded = await probeModelTier(mockOverloadedClient, "gemini-4-test");
+      expect(resOverloaded).toEqual({ tier: "unknown", lastCheckError: "overloaded" });
     });
   });
 });

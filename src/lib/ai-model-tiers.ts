@@ -14,6 +14,7 @@
  */
 
 export type ModelTier = "free" | "paid";
+export type StoredModelTier = "free" | "paid" | "unknown";
 
 /**
  * Keywords that explicitly denote paid / pay-as-you-go frontier models.
@@ -34,6 +35,7 @@ export const KNOWN_PAID_KEYWORDS = [
 export const KNOWN_FREE_KEYWORDS = [
   "flash",
   "hydrogen",
+  "helium",
 ] as const;
 
 /**

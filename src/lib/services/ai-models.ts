@@ -15,11 +15,21 @@ export interface FilteredAiModel {
   name: string;
   displayName: string;
   description: string | null;
-  tier: "free" | "paid";
+  tier: "free" | "paid" | "unknown";
+  tierSource?: string | null;
+  lastCheckedAt?: Date | null;
+  lastCheckError?: string | null;
+}
+
+export interface ModelProbeResult {
+  tier: "free" | "paid" | "unknown";
+  lastCheckError: string | null;
 }
 
 export const DEFAULT_AI_MODEL = "gemini-4-hydrogen";
 export const FALLBACK_AI_MODEL = "gemini-flash-lite-latest";
+export const MODEL_PROBE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 Tage
+export const MODEL_PROBE_TIMEOUT_MS = 8000;
 
 export {
   getModelTier,
@@ -85,9 +95,13 @@ export async function getStoredAiModels(): Promise<FilteredAiModel[]> {
       name: m.name,
       displayName: m.displayName,
       description: m.description,
-      tier: (m.tier === "free" || m.tier === "paid")
-        ? (m.tier as "free" | "paid")
-        : getModelTier(m.id, m.displayName),
+      tier:
+        m.tier === "free" || m.tier === "paid" || m.tier === "unknown"
+          ? (m.tier as "free" | "paid" | "unknown")
+          : getHeuristicModelTier(m.id, m.displayName),
+      tierSource: m.tierSource ?? null,
+      lastCheckedAt: m.lastCheckedAt ?? null,
+      lastCheckError: m.lastCheckError ?? null,
     }));
   } catch (error) {
     console.error("Fehler beim Laden der gespeicherten KI-Modelle:", error);
@@ -138,40 +152,131 @@ export function isSuitableModel(id: string): boolean {
 }
 
 /**
- * Probes a model with a minimal 1-token prompt to verify if it works on the Free Tier
- * or requires a paid pay-as-you-go billing account.
+ * Classifies an error returned by a Gemini model probe request.
+ * Only an explicit quota exhaustion with `limit: 0` proves a model is Paid-only.
+ * Transient errors (RPM/RPD rate limit > 0, 503 overload, timeout, unknown 4xx/5xx)
+ * return "unknown" so free models are never permanently misclassified as "paid".
+ */
+export function classifyProbeError(err: unknown): ModelProbeResult {
+  const errObj = err as Record<string, any> | null | undefined;
+  const rawMessage =
+    typeof err === "string"
+      ? err
+      : errObj?.message || errObj?.error?.message || String(err ?? "");
+
+  let serialized = rawMessage;
+  try {
+    if (errObj && typeof errObj === "object") {
+      serialized = `${rawMessage} ${JSON.stringify(errObj)}`;
+    }
+  } catch {
+    // ignore circular structures
+  }
+
+  const lower = serialized.toLowerCase();
+  const status =
+    Number(errObj?.status ?? errObj?.code ?? errObj?.error?.code ?? 0) || 0;
+
+  const isTimeout =
+    lower.includes("timeout") ||
+    lower.includes("timed out") ||
+    lower.includes("aborted") ||
+    errObj?.name === "AbortError";
+  if (isTimeout) {
+    return { tier: "unknown", lastCheckError: "timeout" };
+  }
+
+  const isQuotaOr429 =
+    status === 429 ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("quota exceeded") ||
+    lower.includes("quota limit");
+  const hasLimitZero =
+    /limit\s*:\s*0\b/i.test(serialized) ||
+    /"limit"\s*:\s*"?0"?\b/i.test(serialized);
+
+  if (isQuotaOr429 && hasLimitZero) {
+    return { tier: "paid", lastCheckError: "quota_limit_zero" };
+  }
+
+  if (isQuotaOr429 || lower.includes("rate limit") || lower.includes("too many requests")) {
+    return { tier: "unknown", lastCheckError: "rate_limited" };
+  }
+
+  if (
+    status === 503 ||
+    lower.includes("unavailable") ||
+    lower.includes("overloaded") ||
+    lower.includes("high demand")
+  ) {
+    return { tier: "unknown", lastCheckError: "overloaded" };
+  }
+
+  return { tier: "unknown", lastCheckError: "error" };
+}
+
+/**
+ * Probes a model with a minimal prompt to check whether it is callable on the configured key.
+ * Returns:
+ * - "free" when the model responds successfully
+ * - "paid" ONLY when Google explicitly reports quota limit: 0
+ * - "unknown" for transient or inconclusive errors (503, rate limit > 0, timeout, etc.)
  */
 export async function probeModelTier(
   aiClient: any,
-  modelId: string
-): Promise<"free" | "paid"> {
-  try {
-    if (aiClient?.models?.generateContent) {
-      await aiClient.models.generateContent({
-        model: modelId,
-        contents: "ping",
-        config: { maxOutputTokens: 1 },
-      });
-      return "free";
-    }
-    return "paid";
-  } catch (err: any) {
-    const msg = (err?.message || "").toLowerCase();
-    console.info(`[ModelProbe] Modell ${modelId} nicht im Free Tier verfügbar (${msg.slice(0, 100)}) -> paid`);
-    return "paid";
+  modelId: string,
+  timeoutMs: number = MODEL_PROBE_TIMEOUT_MS
+): Promise<ModelProbeResult> {
+  if (!aiClient?.models?.generateContent) {
+    return { tier: "unknown", lastCheckError: "error" };
   }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const requestPromise = aiClient.models.generateContent({
+      model: modelId,
+      contents: "ping",
+      config: { maxOutputTokens: 16 },
+    });
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Probe timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+
+    await Promise.race([requestPromise, timeoutPromise]);
+    return { tier: "free", lastCheckError: null };
+  } catch (err: unknown) {
+    const classified = classifyProbeError(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    console.info(
+      `[ModelProbe] Modell ${modelId} -> ${classified.tier} (${classified.lastCheckError}): ${msg.slice(0, 120)}`
+    );
+    return classified;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export interface FetchModelsOptions {
+  forceReprobe?: boolean;
 }
 
 /**
  * Connects to Google GenAI API using configured keys,
  * retrieves all available models, filters for text/vision Gemini models,
- * and saves them into the SQLite database.
+ * probes unclassified/stale models sequentially, and saves them into the database.
  */
-export async function fetchAndPersistGoogleModels(customAiClient?: any): Promise<{
+export async function fetchAndPersistGoogleModels(
+  customAiClient?: any,
+  options?: FetchModelsOptions
+): Promise<{
   success: boolean;
   count: number;
   error?: string;
 }> {
+  const forceReprobe = Boolean(options?.forceReprobe);
   const validModels: FilteredAiModel[] = [];
   let activeAiClient: any = customAiClient;
 
@@ -187,7 +292,7 @@ export async function fetchAndPersistGoogleModels(customAiClient?: any): Promise
           name: m.name || `models/${id}`,
           displayName: m.displayName || id,
           description: m.description || null,
-          tier: "free",
+          tier: "unknown",
         });
       }
 
@@ -312,36 +417,74 @@ export async function fetchAndPersistGoogleModels(customAiClient?: any): Promise
     }
   }
 
-  // Retrieve existing models from database to reuse previously probed/stored tiers
+  // Retrieve existing models from database to reuse fresh previously probed/stored tiers
   const existingDbModels = await prisma.aiModel.findMany({
     where: { provider: "gemini" },
-    select: { id: true, tier: true },
+    select: {
+      id: true,
+      tier: true,
+      tierSource: true,
+      lastCheckedAt: true,
+      lastCheckError: true,
+    },
   }).catch(() => []);
-  const existingTierMap = new Map(existingDbModels.map((m) => [m.id, m.tier]));
+  const existingMap = new Map(existingDbModels.map((m) => [m.id, m]));
+  const now = new Date();
 
-  // Resolve tier for each model
-  await Promise.all(
-    validModels.map(async (model) => {
-      const existingTier = existingTierMap.get(model.id);
-      if (existingTier === "free" || existingTier === "paid") {
-        model.tier = existingTier;
-        return;
-      }
+  // Resolve tier for each model sequentially to avoid bursting Free Tier RPM limits during probing
+  for (const model of validModels) {
+    const existing = existingMap.get(model.id);
+    const hasFreshTier =
+      existing &&
+      (existing.tier === "free" || existing.tier === "paid") &&
+      existing.lastCheckedAt instanceof Date &&
+      now.getTime() - existing.lastCheckedAt.getTime() < MODEL_PROBE_TTL_MS;
 
-      const heuristic = getHeuristicModelTier(model.id, model.displayName);
-      if (heuristic === "paid" || heuristic === "free") {
-        model.tier = heuristic;
-        return;
-      }
+    if (!forceReprobe && hasFreshTier) {
+      model.tier = existing.tier as "free" | "paid";
+      model.tierSource = existing.tierSource ?? "probe";
+      model.lastCheckedAt = existing.lastCheckedAt;
+      model.lastCheckError = existing.lastCheckError ?? null;
+      continue;
+    }
 
-      // Model is unclassified/new: run lightweight 1-token probe test
-      if (activeAiClient) {
-        model.tier = await probeModelTier(activeAiClient, model.id);
+    const heuristic = getHeuristicModelTier(model.id, model.displayName);
+    if (heuristic === "paid" || heuristic === "free") {
+      model.tier = heuristic;
+      model.tierSource = "heuristic";
+      model.lastCheckedAt = now;
+      model.lastCheckError = null;
+      continue;
+    }
+
+    // Model is unclassified/new (or stale/forceReprobe): run lightweight probe test
+    if (activeAiClient?.models?.generateContent) {
+      const probe = await probeModelTier(activeAiClient, model.id);
+      if (probe.tier === "free" || probe.tier === "paid") {
+        model.tier = probe.tier;
+        model.tierSource = "probe";
+        model.lastCheckedAt = now;
+        model.lastCheckError = probe.lastCheckError;
       } else {
-        model.tier = getModelTier(model.id, model.displayName);
+        // Inconclusive/transient error: preserve previous confirmed tier if any, never mark blindly as paid
+        model.tier =
+          existing?.tier === "free" || existing?.tier === "paid"
+            ? (existing.tier as "free" | "paid")
+            : "unknown";
+        model.tierSource = existing?.tierSource ?? "probe";
+        model.lastCheckedAt = existing?.lastCheckedAt ?? null;
+        model.lastCheckError = probe.lastCheckError;
       }
-    })
-  );
+    } else {
+      model.tier =
+        existing?.tier === "free" || existing?.tier === "paid"
+          ? (existing.tier as "free" | "paid")
+          : "unknown";
+      model.tierSource = existing?.tierSource ?? "heuristic";
+      model.lastCheckedAt = existing?.lastCheckedAt ?? null;
+      model.lastCheckError = existing?.lastCheckError ?? null;
+    }
+  }
 
   // Store in database
   const validIds = validModels.map((m) => m.id);
@@ -364,6 +507,9 @@ export async function fetchAndPersistGoogleModels(customAiClient?: any): Promise
           description: model.description,
           provider: "gemini",
           tier: model.tier,
+          tierSource: model.tierSource ?? null,
+          lastCheckedAt: model.lastCheckedAt ?? null,
+          lastCheckError: model.lastCheckError ?? null,
         },
         create: {
           id: model.id,
@@ -372,6 +518,9 @@ export async function fetchAndPersistGoogleModels(customAiClient?: any): Promise
           description: model.description,
           provider: "gemini",
           tier: model.tier,
+          tierSource: model.tierSource ?? null,
+          lastCheckedAt: model.lastCheckedAt ?? null,
+          lastCheckError: model.lastCheckError ?? null,
         },
       });
     }

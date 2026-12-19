@@ -359,7 +359,9 @@ export async function syncOpenAiModelsAction(): Promise<{
   return result
 }
 
-export async function syncAiModelsAction(): Promise<{
+export async function syncAiModelsAction(options?: {
+  forceReprobe?: boolean;
+}): Promise<{
   success: boolean;
   count: number;
   error?: string;
@@ -372,7 +374,7 @@ export async function syncAiModelsAction(): Promise<{
   }
 
   const { fetchAndPersistGoogleModels } = await import("@/lib/services/ai-models")
-  const result = await fetchAndPersistGoogleModels()
+  const result = await fetchAndPersistGoogleModels(undefined, options)
   revalidatePath("/settings")
 
   const { getApiStats } = await import("@/actions/api-stats")
