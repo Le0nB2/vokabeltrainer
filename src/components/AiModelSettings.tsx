@@ -22,7 +22,7 @@ import {
 } from "lucide-react"
 import { ApiUsageChart } from "@/components/ApiUsageChart"
 import type { ApiStatsResult } from "@/actions/api-stats"
-import { isPaidModel, getModelTier } from "@/lib/ai-model-tiers"
+import { getHeuristicModelTier } from "@/lib/ai-model-tiers"
 
 type ModelItem = {
   id: string
@@ -30,6 +30,9 @@ type ModelItem = {
   displayName: string
   description: string | null
   tier?: string | null
+  tierSource?: string | null
+  lastCheckedAt?: Date | string | null
+  lastCheckError?: string | null
 }
 
 type Settings = {
@@ -275,18 +278,20 @@ export function AiModelSettings({
     }
   }
 
-  const handleRefreshModels = async () => {
+  const handleRefreshModels = async (forceReprobe = false) => {
     setIsRefreshing(true)
     setFeedback(null)
     try {
-      const res = await syncAiModelsAction()
+      const res = await syncAiModelsAction(forceReprobe ? { forceReprobe: true } : undefined)
       if (res.apiStats) {
         setStats(res.apiStats)
       }
       if (res.success) {
         setFeedback({
           type: "success",
-          message: `${res.count} für die Anwendung geeignete Modelle von Google synchronisiert.`,
+          message: forceReprobe
+            ? `${res.count} Gemini-Modelle synchronisiert und Free-Tier-Verfügbarkeit neu geprüft.`
+            : `${res.count} für die Anwendung geeignete Modelle von Google synchronisiert.`,
         })
         const { getAvailableAiModelsAction } = await import("@/actions/settings")
         const updated = await getAvailableAiModelsAction()
@@ -373,17 +378,29 @@ export function AiModelSettings({
     }
   }
 
-  // Check whether a model requires Paid API billing (Pro, Carbon, Neon, Argon, etc.)
-  const isPaidModelCheck = (modelId: string, modelDisplayName?: string) => {
+  const getEffectiveTier = (
+    modelId: string,
+    modelDisplayName?: string
+  ): "free" | "paid" | "unknown" => {
     const found = models.find((m) => m.id === modelId);
-    if (found?.tier === "paid") return true;
-    if (found?.tier === "free") return false;
-    return isPaidModel(modelId, modelDisplayName || found?.displayName);
+    if (found?.tier === "free" || found?.tier === "paid" || found?.tier === "unknown") {
+      return found.tier;
+    }
+    return getHeuristicModelTier(modelId, modelDisplayName || found?.displayName);
   };
 
-  const isPaidSelected = isPaidModelCheck(selectedModel);
-  const freeModels = models.filter((m) => !isPaidModelCheck(m.id, m.displayName));
-  const paidModels = models.filter((m) => isPaidModelCheck(m.id, m.displayName));
+  const selectedModelMeta = models.find((m) => m.id === selectedModel);
+  const selectedTier = getEffectiveTier(selectedModel);
+  const freeModels = models.filter((m) => getEffectiveTier(m.id, m.displayName) === "free");
+  const unknownModels = models.filter((m) => getEffectiveTier(m.id, m.displayName) === "unknown");
+  const paidModels = models.filter((m) => getEffectiveTier(m.id, m.displayName) === "paid");
+
+  const unknownReasonLabel = (reason?: string | null) => {
+    if (reason === "overloaded") return "Beim letzten Abruf überlastet (503).";
+    if (reason === "rate_limited") return "Beim letzten Abruf temporär im Rate-Limit (429).";
+    if (reason === "timeout") return "Beim letzten Abruf Zeitüberschreitung (Timeout).";
+    return "Free-Tier-Verfügbarkeit noch nicht eindeutig bestätigt.";
+  };
 
   return (
     <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-6 shadow-sm mt-8 space-y-6">
@@ -758,17 +775,28 @@ export function AiModelSettings({
               <h3 className="text-base font-bold text-zinc-900 dark:text-zinc-100">
                 Gemini Modell-Auswahl
               </h3>
-              <button
-                type="button"
-                onClick={handleRefreshModels}
-                disabled={isRefreshing}
-                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer self-start sm:self-auto"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin text-blue-600" : ""}`}
-                />
-                {isRefreshing ? "Rufe Modelle ab..." : "Modelle jetzt abrufen"}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                <button
+                  type="button"
+                  onClick={() => handleRefreshModels(false)}
+                  disabled={isRefreshing}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin text-blue-600" : ""}`}
+                  />
+                  {isRefreshing ? "Rufe Modelle ab..." : "Modelle jetzt abrufen"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRefreshModels(true)}
+                  disabled={isRefreshing}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Verfügbarkeit neu prüfen
+                </button>
+              </div>
             </div>
 
             <div className="p-4 bg-zinc-50 dark:bg-zinc-800/50 rounded-lg">
@@ -792,10 +820,20 @@ export function AiModelSettings({
                   )}
 
                   {freeModels.length > 0 && (
-                    <optgroup label="Kostenlos / Free Tier (z. B. Hydrogen & Flash)">
+                    <optgroup label="Kostenlos / Free Tier (z. B. Helium, Hydrogen & Flash)">
                       {freeModels.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.displayName} [Free Tier]
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+
+                  {unknownModels.length > 0 && (
+                    <optgroup label="Noch nicht bestätigt (Status unklar)">
+                      {unknownModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.displayName} [Unbestätigt]
                         </option>
                       ))}
                     </optgroup>
@@ -813,11 +851,20 @@ export function AiModelSettings({
                 </select>
               </div>
 
-              {isPaidSelected ? (
+              {selectedTier === "paid" ? (
                 <div className="mt-3 flex items-start gap-2 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 text-amber-800 dark:text-amber-300 text-xs">
                   <CreditCard className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                   <div>
                     <span className="font-semibold">Paid API erforderlich:</span> Für dieses Modell (z. B. Carbon, Neon / Pro) ist ein Google AI Studio Abrechnungskonto (Billing) erforderlich, da es im reinen Free Tier kein Kontingent besitzt.
+                  </div>
+                </div>
+              ) : selectedTier === "unknown" ? (
+                <div className="mt-3 flex items-start gap-2 p-3 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50 text-blue-800 dark:text-blue-300 text-xs">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
+                  <div>
+                    <span className="font-semibold">Noch nicht bestätigt:</span>{" "}
+                    {unknownReasonLabel(selectedModelMeta?.lastCheckError)}{" "}
+                    Nutze „Verfügbarkeit neu prüfen“, um es erneut zu testen.
                   </div>
                 </div>
               ) : (

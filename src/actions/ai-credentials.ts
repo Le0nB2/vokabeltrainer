@@ -142,6 +142,19 @@ export async function saveAiKeyAction(
       })
     }
 
+    if (provider === "gemini_key") {
+      // Ein neuer Gemini API-Key kann ein anderes Billing-Tier haben -> Probe-Ergebnisse invalidieren
+      await prisma.aiModel.updateMany({
+        where: { provider: "gemini", tierSource: "probe" },
+        data: {
+          tier: "unknown",
+          tierSource: null,
+          lastCheckedAt: null,
+          lastCheckError: null,
+        },
+      }).catch(() => {})
+    }
+
     const activeProvider =
       provider === "gemini_key"
         ? "gemini"

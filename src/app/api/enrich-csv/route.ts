@@ -6,8 +6,8 @@ import { consumeRateLimit, formatRetryDuration, getClientIpFromHeaders } from "@
 import { triggerBackgroundEnrichment } from "@/lib/services/background-enricher";
 import prisma from "@/lib/prisma";
 
-export const MAX_CARDS_PER_ENRICH_REQUEST = 50;
-export const MAX_TEXT_LENGTH_PER_CARD = 500;
+const MAX_CARDS_PER_ENRICH_REQUEST = 50;
+const MAX_TEXT_LENGTH_PER_CARD = 500;
 
 const cardSchema = z.object({
   id: z.string().min(1, "ID darf nicht leer sein").max(100, "ID darf maximal 100 Zeichen lang sein"),

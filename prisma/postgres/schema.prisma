@@ -110,14 +110,17 @@ model UserAiCredential {
 }
 
 model AiModel {
-  id          String   @id
-  name        String
-  displayName String
-  description String?
-  provider    String   @default("gemini")
-  tier        String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id             String    @id
+  name           String
+  displayName    String
+  description    String?
+  provider       String    @default("gemini")
+  tier           String?   // "free" | "paid" | "unknown"
+  tierSource     String?   // "probe" | "heuristic" | "manual"
+  lastCheckedAt  DateTime?
+  lastCheckError String?   // "quota_limit_zero" | "rate_limited" | "overloaded" | "timeout" | "error"
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 }
 
 model ApiUsageLog {
